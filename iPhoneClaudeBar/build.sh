@@ -15,8 +15,12 @@ echo "Compiling universal binary (arm64 + x86_64)…"
 # Two single-arch compiles joined by lipo, with the deployment target pinned so the binary
 # runs on older macOS than the build machine.
 swiftc -O -target arm64-apple-macos12.0  Sources/*.swift -o "$BIN.arm64"  -framework Cocoa
-swiftc -O -target x86_64-apple-macos12.0 Sources/*.swift -o "$BIN.x86_64" -framework Cocoa
-lipo -create "$BIN.arm64" "$BIN.x86_64" -output "$BIN"
+if swiftc -O -target x86_64-apple-macos12.0 Sources/*.swift -o "$BIN.x86_64" -framework Cocoa; then
+  lipo -create "$BIN.arm64" "$BIN.x86_64" -output "$BIN"
+else
+  echo "x86_64 link failed — building arm64-only"
+  mv "$BIN.arm64" "$BIN"
+fi
 rm -f "$BIN.arm64" "$BIN.x86_64"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

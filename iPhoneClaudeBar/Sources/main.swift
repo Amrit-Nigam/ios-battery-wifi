@@ -252,6 +252,7 @@ final class Controller: NSObject, NSMenuDelegate {
     var showTimer = UserDefaults.standard.object(forKey: "showTimer") as? Bool ?? true
     var showPhone = UserDefaults.standard.object(forKey: "showPhone") as? Bool ?? true
     var showAirpods = UserDefaults.standard.object(forKey: "showAirpods") as? Bool ?? true
+    var showLabel = UserDefaults.standard.object(forKey: "showLabel") as? Bool ?? false
 
     var baseLabel = "—"                          // status text without the elapsed timer
     var claudeStartedAt = 0.0                    // unix start of the current busy run (0 = not busy)
@@ -369,7 +370,7 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     func applyClaudeTitle() {
-        var t = baseLabel
+        var t = showLabel ? baseLabel : ""
         if showTimer, claudeStartedAt > 0 {
             let e = Int(Date().timeIntervalSince1970 - claudeStartedAt)
             if e >= 0 { t += "  " + fmtElapsed(e) }
@@ -462,6 +463,11 @@ final class Controller: NSObject, NSMenuDelegate {
             self?.showAirpods = on
             UserDefaults.standard.set(on, forKey: "showAirpods")
             self?.airpodsItem.isVisible = on
+        })
+        menu.addItem(toggleRow(title: "Show status text", isOn: showLabel) { [weak self] on in
+            self?.showLabel = on
+            UserDefaults.standard.set(on, forKey: "showLabel")
+            self?.applyClaudeTitle()
         })
         menu.addItem(toggleRow(title: "Show timer", isOn: showTimer) { [weak self] on in
             self?.showTimer = on
