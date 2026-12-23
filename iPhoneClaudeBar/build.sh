@@ -55,6 +55,9 @@ echo "Built $APP"
 # ./build.sh --install  -> copy into /Applications so it's a proper, always-available app
 # (launch from Spotlight/Launchpad, and a stable path for the "Start at login" item).
 if [[ "${1:-}" == "--install" ]]; then
+  # The app and the status server share the /agents format, so update them together.
+  cp agent_activity.py codex_activity.py codex_status.py "$HOME/.claude/statusbar/"
+  launchctl kickstart -k "gui/$(id -u)/com.tvport.claude-status" || echo "Status server not restarted"
   DEST="/Applications/$NAME.app"
   # Quit a running copy so the bundle can be replaced cleanly.
   pkill -f "iPhoneClaudeBar" 2>/dev/null || true

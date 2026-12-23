@@ -5,7 +5,8 @@ import ServiceManagement
 // loader whose color reflects Claude Code's state, plus the current status text.
 //
 //   GET http://127.0.0.1:4770/battery -> { phone: { level, charging, present, stale, source } }
-//   GET http://127.0.0.1:4770/status  -> { state, label, tool, project }
+//   GET http://127.0.0.1:4770/agents  -> { primary: session, sessions: [session], hold }
+//     session = { agent, client, state, label, tool, project, startedAt }
 //
 // No Mac battery (macOS shows that natively). The creature is drawn procedurally — no GIFs.
 
@@ -15,6 +16,7 @@ let ANIM_FPS = 30.0
 
 // State -> bloom color (RGB 0-255), matching the pixloader variants the user supplied.
 let COL_CODING = (CGFloat(222), CGFloat(115), CGFloat(86))   // #DE7356  working / thinking
+let COL_CODEX  = (CGFloat(59), CGFloat(130), CGFloat(246))   // #3B82F6  Codex working / thinking
 let COL_ALERT  = (CGFloat(242), CGFloat(242), CGFloat(4))    // #F2F204  waiting / permission
 let COL_DONE   = (CGFloat(4),   CGFloat(242), CGFloat(11))   // #04F20B  finished turn
 let COL_IDLE   = (CGFloat(110), CGFloat(110), CGFloat(122))  // calm gray for idle / offline
@@ -215,7 +217,20 @@ final class ToggleView: NSView {
 // ── Parsed state ──────────────────────────────────────────────────────────────────────────────
 struct Phone { var level: Int; var charging: Bool; var present: Bool; var stale: Bool; var source: String? }
 struct Airpods { var earbuds: Int?; var caseLevel: Int?; var connected: Bool }
-struct Claude { var state: String; var label: String?; var tool: String?; var project: String?; var startedAt: Double }
+struct Session {
+    var state: String, label: String?, tool: String?, project: String?, startedAt: Double, agent: String?, client: String?
+
+    init(_ obj: [String: Any]) {
+        state = (obj["state"] as? String ?? "idle").lowercased()
+        label = obj["label"] as? String
+        tool = obj["tool"] as? String
+        project = obj["project"] as? String
+        startedAt = (obj["startedAt"] as? NSNumber)?.doubleValue ?? 0
+        agent = obj["agent"] as? String
+        client = obj["client"] as? String
+    }
+    var isWorking: Bool { state == "thinking" || state == "tool" }
+}
 
 // ── Controller ────────────────────────────────────────────────────────────────────────────────
 final class Controller: NSObject, NSMenuDelegate {
@@ -244,8 +259,11 @@ final class Controller: NSObject, NSMenuDelegate {
 
     var phone: Phone?
     var airpods: Airpods?
-    var claude: Claude?
+    var claude: Session?                         // the session the menu bar shows
+    var sessions: [Session] = []
     var reachable = false
+    let keepAwake = KeepAwake()
+    var lastAgentsReply = Date.distantPast
 
     var lastState: String?                       // for one-shot sound on transition
     var soundOn = UserDefaults.standard.object(forKey: "soundOn") as? Bool ?? true
@@ -300,17 +318,23 @@ final class Controller: NSObject, NSMenuDelegate {
             } else { self.reachable = false }
             DispatchQueue.main.async { self.renderPhone(); self.renderAirpods() }
         }
-        fetch("/status") { [weak self] obj in
-            guard let self = self else { return }
-            if let obj = obj {
-                self.claude = Claude(state: (obj["state"] as? String ?? "idle").lowercased(),
-                                     label: obj["label"] as? String,
-                                     tool: obj["tool"] as? String,
-                                     project: obj["project"] as? String,
-                                     startedAt: (obj["startedAt"] as? Double) ?? Double(obj["startedAt"] as? Int ?? 0))
-            } else { self.claude = nil }
-            DispatchQueue.main.async { self.renderClaude() }
+        fetch("/agents") { [weak self] obj in
+            DispatchQueue.main.async { self?.applyAgents(obj) }
         }
+    }
+
+    func applyAgents(_ obj: [String: Any]?) {
+        if let obj = obj, let primary = obj["primary"] as? [String: Any] {
+            claude = Session(primary)
+            sessions = (obj["sessions"] as? [[String: Any]] ?? []).map(Session.init)
+            lastAgentsReply = Date()
+            keepAwake.update(wanted: obj["hold"] as? Bool ?? false)
+        } else if Date().timeIntervalSince(lastAgentsReply) > 60 {
+            // A restarting server must not put a working Mac to sleep; a dead one must not keep it up.
+            claude = nil; sessions = []
+            keepAwake.update(wanted: false)
+        }
+        renderClaude()
     }
 
     func fetch(_ path: String, _ done: @escaping ([String: Any]?) -> Void) {
@@ -352,7 +376,7 @@ final class Controller: NSObject, NSMenuDelegate {
     func renderClaude() {
         let st = reachable ? (claude?.state ?? "idle") : "offline"
         switch st {
-        case "thinking", "tool":      bloomColor = COL_CODING; idleMode = false
+        case "thinking", "tool":      bloomColor = claude.map(color) ?? COL_CODING; idleMode = false
         case "waiting", "permission": bloomColor = COL_ALERT;  idleMode = false
         case "done":                  bloomColor = COL_DONE;   idleMode = false
         default:                      idleMode = true                 // idle / offline -> eyes
@@ -441,19 +465,21 @@ final class Controller: NSObject, NSMenuDelegate {
             menu.addItem(info(s))
         } else { menu.addItem(info("Not connected")) }
 
-        menu.addItem(header("Claude"))
-        if let c = claude, reachable {
-            var s = c.label ?? c.state.capitalized
-            if c.state == "tool", let t = c.tool { s += " · \(t)" }
-            if claudeStartedAt > 0 {
-                let e = Int(Date().timeIntervalSince1970 - claudeStartedAt)
-                if e >= 0 { s += " · \(fmtElapsed(e))" }
-            }
-            menu.addItem(info(s))
-            if let proj = c.project, !proj.isEmpty { menu.addItem(info(proj)) }
-        } else { menu.addItem(info("Offline")) }
+        addSessions(to: menu)
+
+        menu.addItem(header("Keep awake"))
+        menu.addItem(info(keepAwakeText))
+        if keepAwake.enabled && keepAwake.lidNeedsPermission {
+            menu.addItem(action("Allow working with the lid closed…", #selector(allowLid)))
+        }
 
         menu.addItem(header("Settings"))
+        menu.addItem(toggleRow(title: "Keep awake while working", isOn: keepAwake.enabled) { [weak self] on in
+            self?.keepAwake.enabled = on
+        })
+        menu.addItem(toggleRow(title: "Keep screen on while working", isOn: keepAwake.screenStaysOn) { [weak self] on in
+            self?.keepAwake.screenStaysOn = on
+        })
         menu.addItem(toggleRow(title: "Show phone battery", isOn: showPhone) { [weak self] on in
             self?.showPhone = on
             UserDefaults.standard.set(on, forKey: "showPhone")
@@ -492,6 +518,55 @@ final class Controller: NSObject, NSMenuDelegate {
         let q = action("Quit", #selector(quit)); q.keyEquivalent = "q"; menu.addItem(q)
     }
 
+    // Every session with something to say, grouped by agent; quiet ones collapse into one line.
+    func addSessions(to menu: NSMenu) {
+        for (agent, title) in [("claude", "Claude"), ("codex", "Codex")] {
+            menu.addItem(header(title))
+            guard reachable else { menu.addItem(info("Offline")); continue }
+            let active = sessions.filter { $0.agent == agent && $0.state != "idle" }
+            if active.isEmpty { menu.addItem(info("Idle")) }
+            for s in active {
+                var text = s.project.flatMap { $0.isEmpty ? nil : $0 } ?? title
+                text += " · " + (s.label ?? s.state.capitalized)
+                if s.startedAt > 0 {
+                    text += " · " + fmtElapsed(max(0, Int(Date().timeIntervalSince1970 - s.startedAt)))
+                }
+                if s.client == "cli" { text += " · CLI" }
+                let item = info(text)
+                item.image = dot(color(of: s))
+                menu.addItem(item)
+            }
+        }
+    }
+
+    func color(of s: Session) -> (CGFloat, CGFloat, CGFloat) {
+        switch s.state {
+        case "waiting", "permission": return COL_ALERT
+        case "done": return COL_DONE
+        default: return s.agent == "codex" ? COL_CODEX : COL_CODING
+        }
+    }
+
+    func dot(_ rgb: (CGFloat, CGFloat, CGFloat)) -> NSImage {
+        NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
+            NSColor(srgbRed: rgb.0 / 255, green: rgb.1 / 255, blue: rgb.2 / 255, alpha: 1).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            return true
+        }
+    }
+
+    var keepAwakeText: String {
+        switch keepAwake.status {
+        case .off:               return "Off, the Mac sleeps as usual"
+        case .ready:             return "Nothing running, the Mac can sleep"
+        case .awake:             return "Awake, you can close the lid"
+        case .awakeLidOpenOnly:  return "Awake while the lid stays open"
+        case .lowBattery:        return "Battery at \(KeepAwake.lowBatteryPercent)% or less, the Mac can sleep"
+        case .tooHot:            return "Mac is too hot, it can sleep"
+        case .blockedByOtherApp: return "Nothing running, but another app is blocking sleep"
+        }
+    }
+
     func header(_ title: String) -> NSMenuItem {
         if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
         let it = NSMenuItem(title: title, action: nil, keyEquivalent: ""); it.isEnabled = false; return it
@@ -524,6 +599,7 @@ final class Controller: NSObject, NSMenuDelegate {
 
     @objc func openDashboard() { if let u = URL(string: SERVER + "/battery") { NSWorkspace.shared.open(u) } }
     @objc func refreshNow() { poll() }
+    @objc func allowLid() { keepAwake.askForLidPermission() }
     @objc func quit() { NSApp.terminate(nil) }
 }
 
